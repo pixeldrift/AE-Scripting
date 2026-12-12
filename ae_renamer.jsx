@@ -6,8 +6,10 @@
 //   - comps: sends them to the Render Queue with output names built from the data
 //   - files: renames existing files on disk
 //
-// Workflow: duplicate a comp N times ("Lower Third 01", "Lower Third 02", ...), paste or
-// load a CSV/TSV/JSON table, select the comps, and rename. The number in each comp's
+// Workflow: load a CSV/TSV/JSON table, select ONE master comp and click "Create Comps from
+// Data": it's duplicated once per row ("Lower Third 01", "Lower Third 02", ...) and the
+// copies are queued with outputs named from the data. (Or duplicate by hand, select the
+// comps, and use Rename Now.) The number in each comp's
 // name picks the data row (row 1 = first row under the header), so the output names come
 // from the content, e.g. template "{First} {Last}".
 //
@@ -292,6 +294,34 @@ var RenamerCore = (function () {
         return stem + (arrayContains(seps, lastChar) ? "" : " ") + token;
     }
 
+    // ---------- Names for comps duplicated from a master ----------
+
+    // Names for `count` copies of a master comp: "Lower Third 01", "Lower Third 02", ...
+    // Uses the numbering pattern if it fits the master's name, otherwise the master's own
+    // number is swapped out, otherwise " {#}" is added. `existing` lists comp names already
+    // in the project; any that clash come back in `clashes`.
+    function planCompNames(masterName, pattern, count, existing) {
+        var pat = "";
+        if (patternNumber(masterName, pattern) !== null) pat = pattern;
+        if (pat === "") pat = suggestPattern(masterName);
+        if (pat === "") pat = masterName + (/[\s_\-]$/.test(masterName) ? "" : " ") + "{#}";
+
+        var width = Math.max(String(count).length, 2);
+        var ln = lastNumber(masterName);
+        if (ln && ln.pad > width) width = ln.pad;
+
+        var taken = {};
+        for (var e = 0; e < existing.length; e++) taken[String(existing[e]).toLowerCase()] = true;
+
+        var names = [], clashes = [];
+        for (var i = 1; i <= count; i++) {
+            var name = pat.split("{#}").join(padNumber(i, width));
+            names.push(name);
+            if (taken.hasOwnProperty(name.toLowerCase())) clashes.push(name);
+        }
+        return { pattern: pat, names: names, clashes: clashes };
+    }
+
     // ---------- Building the new names ----------
 
     function keyOf(dir, name) {
@@ -442,6 +472,7 @@ var RenamerCore = (function () {
         sanitizeName: sanitizeName,
         suggestPattern: suggestPattern,
         suggestTemplate: suggestTemplate,
+        planCompNames: planCompNames,
         buildResults: buildResults,
         planConflicts: planConflicts,
         blockers: blockers,
@@ -517,6 +548,14 @@ function fileItems(files) {
         });
     }
     return items;
+}
+
+function allCompNames() {
+    var out = [];
+    for (var i = 1; i <= app.project.numItems; i++) {
+        if (app.project.item(i) instanceof CompItem) out.push(app.project.item(i).name);
+    }
+    return out;
 }
 
 function fileExists(dir, name) {
@@ -615,6 +654,9 @@ function batchRenamerPanel() {
     groupSelect.alignment = ["fill", "center"];
     groupSelect.spacing = 10;
 
+    var buttonCreate = groupSelect.add("button", undefined, "Create Comps from Data");
+    buttonCreate.helpTip = "Select ONE master comp. It's duplicated once per data row, each copy named " +
+        "with the row number and queued with its output named from the data.";
     var buttonSelect = groupSelect.add("button", undefined, "Refresh Selection");
     var labelSelect = groupSelect.add("statictext", undefined, "No comps selected");
     labelSelect.justify = "right";
@@ -767,6 +809,7 @@ function batchRenamerPanel() {
         var ok = currentItems().length > 0 && dataRows.length > 0;
         buttonDryRun.enabled = ok;
         buttonRename.enabled = ok;
+        buttonCreate.enabled = !inFileMode() && dataRows.length > 0 && getSelectedComps().length === 1;
     }
 
     function updateSelectionLabel() {
@@ -876,6 +919,7 @@ function batchRenamerPanel() {
     // ---------- Events ----------
     function setMode() {
         buttonSelect.text = inFileMode() ? "Select Files to Rename..." : "Refresh Selection";
+        buttonCreate.visible = !inFileMode();
         refreshAll();
     }
     radioComps.onClick = setMode;
@@ -991,6 +1035,74 @@ function batchRenamerPanel() {
         }
 
         showReport("Renaming Report", "RENAMING REPORT - " + countActions(plan.results, "rename") + " renamed.", plan.results);
+        refreshAll();
+    };
+
+    // Duplicate the selected master comp once per data row, name the copies by number,
+    // queue them, and name their outputs from the data.
+    buttonCreate.onClick = function () {
+        var masters = getSelectedComps();
+        if (masters.length !== 1) { alert("Select exactly one master comp."); return; }
+        if (dataRows.length === 0) { alert("Load some data first."); return; }
+
+        var master = masters[0];
+        var plan = RenamerCore.planCompNames(master.name, textPattern.text, dataRows.length, allCompNames());
+
+        if (plan.clashes.length > 0) {
+            alert("Comps with these names already exist:\n" + plan.clashes.slice(0, 5).join("\n") +
+                (plan.clashes.length > 5 ? "\n...and " + (plan.clashes.length - 5) + " more" : "") +
+                "\n\nIf the master is named like one of the copies (e.g. \"" + master.name +
+                "\"), rename the master first, for example by removing its number.");
+            return;
+        }
+
+        // Check the names before creating anything
+        var opts = currentOptions();
+        opts.pattern = plan.pattern;
+        opts.lookup = "number";
+        var virtual = [];
+        for (var v = 0; v < plan.names.length; v++) {
+            virtual.push({ name: plan.names[v], stem: plan.names[v], ext: "", dir: null, isFile: false });
+        }
+        var dry = RenamerCore.planConflicts(RenamerCore.buildResults(virtual, opts), conflictPolicy(), fileExists);
+        if (RenamerCore.blockers(dry).length > 0) {
+            showReport("Can't Create Comps Yet", blockedHeadline(dry).replace("RENAMED", "CREATED"), dry);
+            return;
+        }
+
+        var wanted = [];
+        for (var d = 0; d < dry.length; d++) {
+            if (dry[d].action === "rename" || dry[d].action === "overwrite") wanted.push(plan.names[d]);
+        }
+        if (wanted.length === 0) { alert("Nothing to create."); return; }
+        if (!confirm("Duplicate \"" + master.name + "\" " + wanted.length + " time" + (wanted.length === 1 ? "" : "s") +
+            " (" + wanted[0] + " ... " + wanted[wanted.length - 1] + ") and add them to the Render Queue?")) return;
+
+        app.beginUndoGroup("Batch Rename: Create Comps from Data");
+        try {
+            var copies = [];
+            for (var i = 0; i < wanted.length; i++) {
+                var copy = master.duplicate();
+                copy.name = wanted[i];
+                copies.push(copy);
+            }
+            ensureQueued(copies);
+
+            var items = compItems(copies);
+            var results = RenamerCore.buildResults(items, opts);
+            RenamerCore.planConflicts(results, conflictPolicy(), fileExists);
+            if (RenamerCore.blockers(results).length > 0) {
+                showReport("Output Name Problem",
+                    blockedHeadline(results).replace("NOTHING WAS RENAMED.", "COMPS WERE CREATED AND QUEUED, BUT OUTPUTS WEREN'T NAMED.") +
+                    " (Undo will remove the copies.)", results);
+                return;
+            }
+            applyQueueRenames(results, items);
+            showReport("Create Comps Report",
+                "CREATED " + copies.length + " comps from \"" + master.name + "\" and queued them.", results);
+        } finally {
+            try { app.endUndoGroup(); } catch (e) {}
+        }
         refreshAll();
     };
 
