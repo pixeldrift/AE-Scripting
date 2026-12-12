@@ -1,39 +1,31 @@
 // ========================================
-// Batch Renamer Panel - v.052
+// Batch Renamer Panel - v0.60
 // ========================================
+//
+// Renames things from spreadsheet data, either:
+//   - comps: sends them to the Render Queue with output names built from the data
+//   - files: renames existing files on disk
+//
+// Workflow: duplicate a comp N times ("Lower Third 01", "Lower Third 02", ...), paste or
+// load a CSV/TSV/JSON table, select the comps, and rename. The number in each comp's
+// name picks the data row (row 1 = first row under the header), so the output names come
+// from the content, e.g. template "{First} {Last}".
+//
+// File layout (all in this one file):
+//   1. CORE  - parsing, numbering, templates, conflict planning. No UI, no AE objects.
+//   2. AE    - reading the selection / render queue, applying renames.
+//   3. UI    - the panel.
+//
+// ExtendScript is ES3: no Array.indexOf, String.trim, JSON (on older AE), let/const.
 
 #target aftereffects
 
-// --- Close existing panel if it exists ---
-if (typeof renamerPanel !== "undefined" && renamerPanel instanceof Window) {
-    try { renamerPanel.close(); } catch(e) {}
-    renamerPanel = undefined;
-}
+// ============================================================================
+// 1. CORE (no UI, no After Effects objects)  -- keep these markers; tests use them
+// ============================================================================
+//#CORE-BEGIN
+var RenamerCore = (function () {
 
-// --- Main panel builder ---
-function batchRenamerPanel() {
-
-    // State
-    var dataSource = [];                 // Array of row objects
-    var availableTokens = ["{#}"];       // Tokens shown to user
-    var selectedFiles = [];              // When in file mode
-    var dataHeaders = [];            // Stores headers from CSV/JSON for auto-template
-    var lastAutoTemplate = "";           // Remember suggested filename format
-    var numberPatternModified = false;   // Step 3: disable auto-fill when edited by user
-    var filenamePatternModified = false; // Step 4: disable auto-fill when edited by user
-    var previewIndex = 0;   // zero-based
-    var previewCount = 0;  // total items available for preview
-
-
-
-
-    // Create window
-    renamerPanel = new Window("palette", "Batch Rename Utility", undefined, {resizeable:true});
-    renamerPanel.orientation = "column";
-    renamerPanel.alignChildren = ["fill","top"];
-    renamerPanel.margins = 10;
-
-    // ---------- Helpers ----------
     function arrayContains(arr, val) {
         for (var i = 0; i < arr.length; i++) {
             if (arr[i] === val) return true;
@@ -41,786 +33,971 @@ function batchRenamerPanel() {
         return false;
     }
 
-    function trimES(s) {
-        return String(s).replace(/^\s+|\s+$/g,'');
+    function trim(s) {
+        return String(s).replace(/^[\s﻿\xA0]+|[\s﻿\xA0]+$/g, "");
     }
 
-    // escapeRegExp: safe for building regex from user pattern
     function escapeRegExp(s) {
         return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     }
 
-    // Given a sample name string and a user pattern (e.g. "Comp{#} - v2 - Animation {#}"),
-    // try to extract the digits that correspond to the FIRST {#} occurrence. Returns { number: "01", pad: 2, matched: true }
-    // or null if no pattern match — caller must fallback.
-    function detectNumber(sampleName, pattern) {
-        sampleName = String(sampleName || "");
-        pattern = String(pattern || "");
-
-        if (pattern.indexOf("{#}") === -1) return null;
-
-        // Escape everything then replace the escaped token with a capture
-        var escaped = escapeRegExp(pattern);
-        // replace the first escaped token occurrence
-        escaped = escaped.replace("\\{\\#\\}", "(\\\\d+)");
-        // NOTE: we used double-escaped digits in the replace to produce a valid RegExp (ExtendScript)
-        // Now build regexp
-        var re;
-        try {
-            re = new RegExp(escaped);
-        } catch (e) {
-            return null;
-        }
-
-        var m = sampleName.match(re);
-        if (m && m[1]) {
-            return { number: m[1], pad: m[1].length, matched: true };
-        }
-        return null;
+    function isArray(x) {
+        return Object.prototype.toString.call(x) === "[object Array]";
     }
 
-    // Unified numeric extraction
-    function parseSampleNameNumber(sample) {
-        sampleName = String(sampleName || "");
-        var numberStart = -1, numberEnd = -1;
-        for (var i = sampleName.length - 1; i >= 0; i--) {
-            var c = sampleName.charAt(i);
-            if (c >= "0" && c <= "9") {
-                numberEnd = i + 1;
-                while (i >= 0 && sampleName.charAt(i) >= "0" && sampleName.charAt(i) <= "9") i--;
-                numberStart = i + 1;
-                break;
-            }
+    // ---------- Data parsing ----------
+
+    // Pick the delimiter from the header line (ignoring anything inside quotes).
+    // Tab wins ties, since pasting from a spreadsheet gives tabs.
+    function detectDelimiter(text) {
+        var counts = { "\t": 0, ",": 0, ";": 0 };
+        var inQuotes = false;
+        for (var i = 0; i < text.length; i++) {
+            var c = text.charAt(i);
+            if (c === '"') { inQuotes = !inQuotes; continue; }
+            if (inQuotes) continue;
+            if (c === "\n" || c === "\r") break;
+            if (counts.hasOwnProperty(c)) counts[c]++;
         }
-        if (numberStart !== -1) {
-            var numStr = sampleName.substring(numberStart, numberEnd);
-            return {
-                pre: sampleName.substring(0, numberStart),
-                number: numStr,
-                post: sampleName.substring(numberEnd),
-                pad: numStr.length,
-                matched: true,
-                startIndex: numberStart,
-                endIndex: numberEnd
-            };
-        }
-        return {
-            pre: sampleName,
-            number: null,
-            post: "",
-            pad: 0,
-            matched: false,
-            startIndex: -1,
-            endIndex: -1
-        };
+        if (counts["\t"] > 0 && counts["\t"] >= counts[","] && counts["\t"] >= counts[";"]) return "\t";
+        if (counts[";"] > counts[","]) return ";";
+        return ",";
     }
 
-    function detectNameToken(headers) {
-        if (!headers || headers.length === 0) return "{#}";
-        var normalized = [];
-        for (var i = 0; i < headers.length; i++) normalized.push(String(headers[i]).toLowerCase().replace(/\s+/g,''));
-        var firstIdx=-1, lastIdx=-1, nameIdx=-1;
-        for (var i=0;i<normalized.length;i++){
-            if(firstIdx===-1 && normalized[i].indexOf("first")!==-1) firstIdx=i;
-            if(lastIdx===-1 && normalized[i].indexOf("last")!==-1) lastIdx=i;
-            if(nameIdx===-1 && normalized[i].indexOf("name")!==-1) nameIdx=i;
-        }
-        if(firstIdx!==-1 && lastIdx!==-1) return "{"+headers[firstIdx]+"} {"+headers[lastIdx]+"}"; // use space by default
-        if(nameIdx!==-1) return "{"+headers[nameIdx]+"}";
-        return "{#}";
-    }
+    // RFC 4180-style parser: quoted fields, "" for a literal quote, delimiters and
+    // line breaks inside quotes, CRLF / LF / CR line endings. Returns an array of
+    // rows, each an array of strings. A quote only opens a quoted field at the very
+    // start of a field, so 5" tall stays literal.
+    function parseDelimited(text, delim) {
+        var rows = [], row = [], field = "";
+        var inQuotes = false;
+        var i = 0, n = text.length, c;
 
-    function buildFilenameTemplate(sampleName, headers) {
-        var n = parseSampleNameNumber(sampleName);
-        var token = detectNameToken(headers);
-        var validSeps = ["_", "-", " "];
-        var sep = "_";
-        if (n.pre.length>0 && arrayContains(validSeps, n.pre.slice(-1))) sep = ""; // already has separator
-        return n.pre + sep + token + n.post;
-    }
+        if (n > 0 && text.charCodeAt(0) === 0xFEFF) i = 1; // byte order mark
 
-    // ---------- UI: 1: Renaming Mode ----------
-    var operationModeGroup = renamerPanel.add("panel", undefined, "1: Renaming Mode");
-    operationModeGroup.orientation = "column";
-    operationModeGroup.alignChildren = "fill";
-    operationModeGroup.margins = 10;
-
-    // Radio buttons
-    // -------------
-    var radioButtonCompMode = operationModeGroup.add("radiobutton", undefined, "Send named items to Queue");
-    var radioButtonFileMode = operationModeGroup.add("radiobutton", undefined, "Rename existing files");
-    radioButtonCompMode.value = true;
-
-    // Comp/File selection
-    // -------------------
-    var itemSelectionGroup = operationModeGroup.add("group");
-    itemSelectionGroup.orientation = "row";
-    itemSelectionGroup.alignChildren = ["right","center"];
-    itemSelectionGroup.alignment = ["fill","center"]; // stays single-row
-    itemSelectionGroup.spacing = 10;
-
-    // Left-aligned select button
-    var itemSelectionButton = itemSelectionGroup.add("button", undefined, "Create Comps from Data");
-
-    var itemSelectionInfo = itemSelectionGroup.add("statictext", undefined, "No comps selected");
-    itemSelectionInfo.justify = "right";
-    itemSelectionInfo.alignment = ["right","center"];
-    itemSelectionInfo.preferredSize.width = 180;
-
-
-    // Mode Switching
-    // --------------
-    radioButtonCompMode.onClick = radioButtonFileMode.onClick = function () {
-
-
-        // Change the button text and info text based on mode selection
-        if (radioButtonCompMode.value) {
-            // COMP MODE
-            itemSelectionButton.text = "Create Comps from Data";
-            itemSelectionInfo.text = "No comps selected";
-        } else {
-
-            // FILE MODE
-            itemSelectionButton.text = "Select Files to Rename...";
-            itemSelectionInfo.text = "No files selected";
-        }
-
-        // Refresh the text based on actual selection
-        updateSelectionInfo();
-
-        // Change the inferred template based on comp vs files
-        autoSuggestFilenameTemplate();
-
-        // Enable or disable execution buttons
-        updateExecutionButtonsState();
-    };
-
-    function updateSelectionInfo() {
-
-        if (radioButtonCompMode.value) {
-            // We are reaching here
-            var comps = getSelectedComps();
-            if (comps.length === 0) {
-                itemSelectionInfo.text = "No comps selected";
-                itemSelectionButton.enabled = false;
-            } else {
-                itemSelectionInfo.text = "Comps selected: " + comps.length;
-                itemSelectionButton.enabled = true;
-            }
-
-        } else { // File mode
-            // We are NOT reaching here
-            if (selectedFiles.length === 0) {
-                itemSelectionInfo.text = "No files selected";
-                itemSelectionButton.enabled = true;
-            } else {
-                itemSelectionInfo.text = "Files selected: " + selectedFiles.length;
-                itemSelectionButton.enabled = true;
-            }
-        }
-
-        itemSelectionGroup.layout.layout(true);
-    }
-
-    // ---------- UI: 2: Data Source ----------
-    var dataGroup = renamerPanel.add("panel", undefined, "2: Data Source");
-    dataGroup.orientation = "column";
-    dataGroup.alignChildren = "fill";
-    dataGroup.margins = 10;
-
-    var helperText = "Paste data here (CSV, TSV, or JSON)";
-    var txtData = dataGroup.add("edittext", undefined, helperText, {multiline:true});
-    txtData.preferredSize.height = 80;
-    var dataHintActive = true;
-
-    txtData.onActivate = function() {
-        if(dataHintActive) { txtData.text = ""; dataHintActive = false; }
-    };
-    txtData.onDeactivate = function() {
-        if(trimES(txtData.text) === "") { txtData.text = helperText; dataHintActive = true; }
-    };
-
-    var fileGroup = dataGroup.add("group");
-    fileGroup.orientation = "row";
-    fileGroup.alignChildren = "left";
-    fileGroup.add("statictext", undefined, "Or:");
-    var buttonChooseFile = fileGroup.add("button", undefined, "Choose Data File...");
-
-    // ---------- Data info display ----------
-    var dataInfo = fileGroup.add("statictext", undefined, "No data loaded");
-    dataInfo.justify = "right";
-    dataInfo.alignment = ["right","center"];
-    dataInfo.preferredSize.width = 100; // keep it reasonably sized
-
-
-    function parseData(text) {
-        dataSource = [];
-        availableTokens = ["{#}"];
-        if(!text || text === helperText) return;
-
-        try {
-            var headers = [];
-
-            if(text.match(/^\s*\{.*\}\s*$/)) {
-                dataSource = JSON.parse(text) || [];
-                if(dataSource.length > 0 && typeof dataSource[0] === "object") {
-                    for(var key in dataSource[0]) if(dataSource[0].hasOwnProperty(key)) headers.push(key);
+        while (i < n) {
+            c = text.charAt(i);
+            if (inQuotes) {
+                if (c === '"') {
+                    if (text.charAt(i + 1) === '"') { field += '"'; i += 2; continue; }
+                    inQuotes = false; i++; continue;
                 }
-            } else {
-                var linesRaw = text.split(/\r?\n|\r/);
-                var lines = [];
-                for(var i=0;i<linesRaw.length;i++) if(linesRaw[i] && trimES(linesRaw[i])!=="") lines.push(linesRaw[i]);
-                if(lines.length < 2) return;
-                var delimiter = lines[0].indexOf("\t")!==-1 ? "\t" : ",";
-                headers = lines[0].split(delimiter);
-                for(var i=1;i<lines.length;i++){
-                    var row = {};
-                    var cols = lines[i].split(delimiter);
-                    for(var j=0;j<headers.length;j++){
-                        if(headers[j]) row[headers[j]] = cols[j] != undefined ? cols[j] : "";
-                    }
-                    dataSource.push(row);
-                }
+                field += c; i++; continue;
             }
-
-            // Add a list of available header names to use in the template
-            for(var h=0; h<headers.length; h++) availableTokens.push("{"+headers[h]+"}");
-            labelFields.text = "Available tokens: " + availableTokens.join(", ");
-            dataHeaders = headers.slice();
-
-            // Confirm the number of rows detected in the data
-            dataInfo.text = "Data Rows: " + dataSource.length;
-
-            // When data loads, try to suggest a filename template using the current sample name
-            if(!filenamePatternModified && dataHeaders.length > 0) {
-                autoSuggestFilenameTemplate();
+            if (c === '"' && field === "") { inQuotes = true; i++; continue; }
+            if (c === delim) { row.push(field); field = ""; i++; continue; }
+            if (c === "\r" || c === "\n") {
+                if (c === "\r" && text.charAt(i + 1) === "\n") i++;
+                row.push(field); rows.push(row);
+                row = []; field = ""; i++;
+                continue;
             }
-
-        } catch(e) {
-            alert("Failed to parse data: "+e.toString());
-            dataInfo.text = "Unable to load data";
+            field += c; i++;
         }
-
-        updatePreview(0);
+        if (inQuotes) throw new Error("Data has an opening quote with no closing quote.");
+        if (field !== "" || row.length > 0) { row.push(field); rows.push(row); }
+        return rows;
     }
 
-    buttonChooseFile.onClick = function() {
-        var f = File.openDialog("Select CSV/TSV/JSON file");
-        if(!f) return;
-        f.open("r"); var contents = f.read(); f.close();
-        txtData.text = contents;
-        dataHintActive = false;
-        parseData(contents);
-    };
-
-    // ---------- UI: 3: Numbering Pattern ----------
-    var groupPattern = renamerPanel.add("panel", undefined, "3: Numbering Pattern");
-    groupPattern.orientation = "column";
-    groupPattern.alignChildren = "fill";
-    groupPattern.margins = 10;
-
-    var numberPatternHint = groupPattern.add("statictext", undefined, "Use {#} to identify the number pattern that will be replaced.");
-
-    var txtPattern = groupPattern.add("edittext", undefined, "");
-    txtPattern.helpTip = "Use {#} to identify the number that will be replaced";
-    txtPattern.preferredSize.height = 25;
-
-    txtPattern.onActivate = function() {
-        if (!numberPatternModified && groupPattern.text.indexOf("(Autodetected)")!==-1)
-            groupPattern.text = "3: Numbering Pattern";
-    };
-
-    txtPattern.onChanging = function() {
-        numberPatternModified = true;
-        updatePreview(0);
-    };
-
-    // ---------- UI: 4: Filename Template ----------
-    var groupTemplate = renamerPanel.add("panel", undefined, "4: Filename Template");
-    groupTemplate.orientation = "column";
-    groupTemplate.alignChildren = "fill";
-    groupTemplate.margins = 10;
-
-    var labelFields = groupTemplate.add("statictext", undefined, "Available fields: {#}");
-    labelFields.justify = "left";
-
-    var txtTemplate = groupTemplate.add("edittext", undefined, "{#}");
-    txtTemplate.preferredSize.height = 25;
-
-    txtTemplate.onActivate = function() {
-        if (!filenamePatternModified && groupTemplate.text.indexOf("(Autodetected)")!==-1)
-            groupTemplate.text = "4: Filename Template";
-    };
-    txtTemplate.onChanging = function() {
-        if(txtTemplate.text !== lastAutoTemplate) filenamePatternModified = true;
-        updatePreview(0);
-    };
-
-
-    // Preview
-    var groupPreview = groupTemplate.add("group");
-    groupPreview.orientation = "row";
-    groupPreview.alignChildren = ["fill","center"];
-
-    // ---------- Preview Navigation ----------
-    var grpPreviewNav = groupTemplate.add("group");
-    grpPreviewNav.orientation = "row";
-    grpPreviewNav.alignChildren = ["center","center"];
-    grpPreviewNav.spacing = 6;
-
-    // "<" button
-    var btnPrev = grpPreviewNav.add("button", undefined, "<");
-    btnPrev.preferredSize.width = 25;
-
-    // Editable index field
-    var txtPreviewIndex = grpPreviewNav.add("edittext", undefined, "1");
-    txtPreviewIndex.preferredSize.width = 30;
-    txtPreviewIndex.justify = "center";
-
-    // "of N" label
-    var lblPreviewOf = grpPreviewNav.add("statictext", undefined, "of 0");
-
-    // ">" button
-    var btnNext = grpPreviewNav.add("button", undefined, ">");
-    btnNext.preferredSize.width = 25;
-    var labelPreview = groupPreview.add("statictext", undefined, "");
-    labelPreview.alignment = ["fill","center"];
-    labelPreview.preferredSize.width = 300;
-
-
-    // ---------- UI: 5: Filename Conflicts ----------
-    var groupConflicts = renamerPanel.add("panel", undefined, "5: Filename Conflicts");
-    groupConflicts.orientation = "column";
-    groupConflicts.alignChildren = "left";
-    groupConflicts.margins = 0;
-
-    var radioButtonHalt = groupConflicts.add("radiobutton", undefined, "Halt on conflict");
-    var radioButtonSkip = groupConflicts.add("radiobutton", undefined, "Skip existing items");
-    var radioButtonKeep = groupConflicts.add("radiobutton", undefined, "Keep both");
-    var radioButtonOverwrite = groupConflicts.add("radiobutton", undefined, "Overwrite existing files");
-
-    radioButtonHalt.value = true; // SAFE DEFAULT
-
-
-
-    function clampPreviewIndex(i) {
-        if (i < 0) return 0;
-        if (i >= previewCount) return previewCount - 1;
-        return i;
-    }
-
-    function updatePreviewNavigationUI() {
-        // Update index field (1-based for humans)
-        txtPreviewIndex.text = (previewIndex + 1).toString();
-
-        // Update total
-        lblPreviewOf.text = "of " + previewCount;
-
-        // Enable / disable arrows
-        btnPrev.enabled = previewIndex > 0;
-        btnNext.enabled = previewIndex < previewCount - 1;
-    }
-
-    btnPrev.onClick = function () {
-        updatePreview(previewIndex - 1);
-    };
-
-    btnNext.onClick = function () {
-        updatePreview(previewIndex + 1);
-    };
-
-    function commitPreviewIndexFromField() {
-        var n = parseInt(txtPreviewIndex.text, 10);
-        if (isNaN(n)) {
-            updatePreviewNavigationUI(); // revert
-            return;
-        }
-
-        // Convert to zero-based
-        updatePreview(n - 1);
-    }
-
-    txtPreviewIndex.onDeactivate = commitPreviewIndexFromField;
-    txtPreviewIndex.onChange = commitPreviewIndexFromField; // works in some AE versions
-
-
-
-    // ---------- Selection helpers ----------
-    function getSelectedComps() {
-        var sel = app.project.selection || [];
-        var out = [];
-        for (var i=0;i<sel.length;i++){
-            if (sel[i] instanceof CompItem) out.push(sel[i]);
+    function uniqueHeaders(raw) {
+        var out = [], seen = {};
+        for (var i = 0; i < raw.length; i++) {
+            var h = trim(raw[i]);
+            if (h === "") { out.push(""); continue; }
+            var name = h, k = 2;
+            while (seen.hasOwnProperty(name)) { name = h + "_" + k; k++; }
+            seen[name] = true;
+            out.push(name);
         }
         return out;
     }
 
-    function getItemsArrayForProcessing() {
-        if (radioButtonFileMode && radioButtonFileMode.value && selectedFiles && selectedFiles.length>0) return selectedFiles;
-        return getSelectedComps();
+    function parseJSONText(text) {
+        if (typeof JSON !== "undefined" && JSON && JSON.parse) return JSON.parse(text);
+        // Older ExtendScript has no JSON: use the json2.js safety check, then eval
+        var t = text.replace(/\\(?:["\\\/bfnrt]|u[0-9a-fA-F]{4})/g, "@")
+                    .replace(/"[^"\\\n\r]*"|true|false|null|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?/g, "]")
+                    .replace(/(?:^|:|,)(?:\s*\[)+/g, "");
+        if (!/^[\],:{}\s]*$/.test(t)) throw new Error("Data isn't valid JSON.");
+        return eval("(" + text + ")");
     }
 
-    // ---------- getSampleNameAt ----------
-    function getSampleNameAt(idx) {
-        var inFileMode = radioButtonFileMode && radioButtonFileMode.value;
-        if(inFileMode) {
-            if(selectedFiles && selectedFiles.length>idx) {
-                try { return decodeURI(selectedFiles[idx].name); } catch(e) { return selectedFiles[idx].name; }
-            } else if(selectedFiles && selectedFiles.length>0) {
-                try { return decodeURI(selectedFiles[0].name); } catch(e) { return selectedFiles[0].name; }
-            } else return "Sample01";
-        } else {
-            var comps = getSelectedComps();
-            if(comps && comps.length>idx) return comps[idx].name || "Sample01";
-            if(comps && comps.length>0) return comps[0].name || "Sample01";
-            return "Sample01";
-        }
-    }
+    function parseJSONData(text) {
+        var value = parseJSONText(text);
+        var list = null;
 
-    // ---------- Preview builder ----------
-    function updatePreview(index) {
-        if (index === undefined) index = previewIndex;
-
-        var results = generateFilenames();
-        previewCount = results.length;
-
-        previewIndex = clampPreviewIndex(index);
-
-        if (previewCount === 0) {
-            labelPreview.text = "No preview available";
-            updatePreviewNavigationUI();
-            return;
-        }
-
-        var r = results[previewIndex];
-
-        labelPreview.text = "Preview: " + r.after;
-
-        updatePreviewNavigationUI();
-    }
-
-
-
-    // ---------- Auto-suggest filename template ----------
-    function autoSuggestFilenameTemplate() {
-        if (filenamePatternModified) return; // user already edited
-
-        var sample = getSampleNameAt(0);
-        if (!sample) return;
-
-        var token = "{#}"; // default token
-
-        // Prefer first+last or name fields if headers exist
-        if (dataHeaders && dataHeaders.length > 0) {
-            var firstIdx = -1, lastIdx = -1, nameIdx = -1;
-            for (var i = 0; i < dataHeaders.length; i++) {
-                var h = String(dataHeaders[i]).toLowerCase().replace(/\s+/g,"");
-                if(firstIdx===-1 && h.indexOf("first")!==-1) firstIdx = i;
-                if(lastIdx===-1 && h.indexOf("last")!==-1) lastIdx = i;
-                if(nameIdx===-1 && h.indexOf("name")!==-1) nameIdx = i;
+        if (isArray(value)) {
+            list = value;
+        } else if (value && typeof value === "object") {
+            // {"rows": [...]} -> use the one array property; otherwise a single row
+            var arrayKeys = [];
+            for (var key in value) {
+                if (value.hasOwnProperty(key) && isArray(value[key])) arrayKeys.push(key);
             }
-            if(firstIdx!==-1 && lastIdx!==-1) token = "{"+dataHeaders[firstIdx]+"} {"+dataHeaders[lastIdx]+"}";
-            else if(nameIdx!==-1) token = "{"+dataHeaders[nameIdx]+"}";
+            list = arrayKeys.length === 1 ? value[arrayKeys[0]] : [value];
         }
+        if (!list) throw new Error("JSON should be an array of objects.");
 
-        // Parse sample name to find last numeric group
-        var parsed = parseSampleNameNumber(sample);
-        var sep = "_";
-        var validSeps = ["_", "-", " "];
-
-        if(parsed.number) {
-            if(parsed.pre.length>0 && arrayContains(validSeps, parsed.pre.slice(-1))) sep = "";
-            txtTemplate.text = parsed.pre + sep + token + parsed.post;
-        } else {
-            var lastChar = sample.slice(-1);
-            var sep2 = (["_","-"," "].indexOf(lastChar)!==-1) ? "" : " ";
-            txtTemplate.text = sample + sep2 + token;
+        var headers = [], seen = {}, rows = [];
+        for (var i = 0; i < list.length; i++) {
+            var item = list[i];
+            if (!item || typeof item !== "object" || isArray(item)) {
+                throw new Error("JSON should be an array of objects (item " + (i + 1) + " isn't).");
+            }
+            var row = {};
+            for (var k in item) {
+                if (!item.hasOwnProperty(k)) continue;
+                if (!seen.hasOwnProperty(k)) { seen[k] = true; headers.push(k); }
+                row[k] = (item[k] === null || item[k] === undefined) ? "" : String(item[k]);
+            }
+            rows.push(row);
         }
-
-        lastAutoTemplate = txtTemplate.text;
-        groupTemplate.text = "4: Filename Template (Autodetected)";
-        filenamePatternModified = false;
-
-        updatePreview(0);
+        return { rows: rows, headers: headers, format: "JSON" };
     }
 
+    // Returns { rows: [ {header: value} ], headers: [...], format: "CSV"|"TSV"|... }
+    // Throws an Error with a readable message if the data can't be read.
+    function parseData(text) {
+        text = String(text || "");
+        if (text.charCodeAt(0) === 0xFEFF) text = text.substring(1);
+        var trimmed = trim(text);
+        if (trimmed === "") return { rows: [], headers: [], format: "" };
 
-    // ---------- Core: Generate Filenames ----------
-    function generateFilenames() {
+        var first = trimmed.charAt(0);
+        if (first === "{" || first === "[") return parseJSONData(trimmed);
+
+        var delim = detectDelimiter(text);
+        var table = parseDelimited(text, delim);
+
+        // Drop blank lines
+        var lines = [];
+        for (var i = 0; i < table.length; i++) {
+            var blank = true;
+            for (var j = 0; j < table[i].length; j++) {
+                if (trim(table[i][j]) !== "") { blank = false; break; }
+            }
+            if (!blank) lines.push(table[i]);
+        }
+        if (lines.length < 2) throw new Error("Need a header row plus at least one row of data.");
+
+        var headers = uniqueHeaders(lines[0]);
+        var rows = [];
+        for (var r = 1; r < lines.length; r++) {
+            var obj = {};
+            for (var c = 0; c < headers.length; c++) {
+                if (headers[c] === "") continue;
+                obj[headers[c]] = c < lines[r].length ? lines[r][c] : "";
+            }
+            rows.push(obj);
+        }
+
+        var usable = [];
+        for (var h = 0; h < headers.length; h++) if (headers[h] !== "") usable.push(headers[h]);
+
+        var fmt = delim === "\t" ? "TSV" : (delim === ";" ? "CSV (;)" : "CSV");
+        return { rows: rows, headers: usable, format: fmt };
+    }
+
+    // ---------- Numbers in names ----------
+
+    // Last run of digits in a name: { pre, number, post, pad } or null
+    function lastNumber(name) {
+        var m = /^([\s\S]*?)(\d+)(\D*)$/.exec(String(name));
+        if (!m) return null;
+        return { pre: m[1], number: m[2], post: m[3], pad: m[2].length };
+    }
+
+    // Pull the number out of a name using a pattern like "Lower Third {#}".
+    // Returns the digits as a string, or null if the pattern has no {#} or doesn't match.
+    function patternNumber(name, pattern) {
+        pattern = String(pattern || "");
+        var parts = pattern.split("{#}");
+        if (parts.length < 2) return null;
+
+        var src = escapeRegExp(parts[0]) + "(\\d+)";
+        for (var i = 1; i < parts.length; i++) {
+            src += escapeRegExp(parts[i]);
+            if (i < parts.length - 1) src += "\\d+"; // any further {#} just has to be digits
+        }
+        var re;
+        try { re = new RegExp(src); } catch (e) { return null; }
+        var m = re.exec(String(name));
+        return m ? m[1] : null;
+    }
+
+    function padNumber(n, width) {
+        var s = String(n);
+        while (s.length < width) s = "0" + s;
+        return s;
+    }
+
+    // ---------- Templates ----------
+
+    // Replace {#} and {Header} tokens in one pass (so values are never re-scanned).
+    // Returns { text, unresolved: ["{Foo}", ...] }
+    function fillTemplate(template, number, row) {
+        var unresolved = [];
+        var text = String(template).replace(/\{([^{}]*)\}/g, function (whole, key) {
+            if (key === "#") return number;
+            if (row && row.hasOwnProperty(key)) return String(row[key]);
+            unresolved.push(whole);
+            return whole;
+        });
+        return { text: text, unresolved: unresolved };
+    }
+
+    // Make a string safe to use as a file name on macOS and Windows
+    function sanitizeName(s) {
+        s = String(s)
+            .replace(/[\u0000-\u001F]/g, " ")
+            .replace(/[\/\\:*?"<>|]/g, "-")
+            .replace(/\s+/g, " ");
+        s = trim(s);
+        s = s.replace(/^\.+/, "").replace(/[. ]+$/, "");
+        return s;
+    }
+
+    // ---------- Suggestions for the UI ----------
+
+    function suggestPattern(stem) {
+        var n = lastNumber(stem);
+        return n ? n.pre + "{#}" + n.post : "";
+    }
+
+    function suggestToken(headers) {
+        if (!headers || headers.length === 0) return "{#}";
+        var firstIdx = -1, lastIdx = -1, nameIdx = -1;
+        for (var i = 0; i < headers.length; i++) {
+            var h = String(headers[i]).toLowerCase().replace(/\s+/g, "");
+            if (firstIdx === -1 && h.indexOf("first") !== -1) firstIdx = i;
+            if (lastIdx === -1 && h.indexOf("last") !== -1) lastIdx = i;
+            if (nameIdx === -1 && h.indexOf("name") !== -1) nameIdx = i;
+        }
+        if (firstIdx !== -1 && lastIdx !== -1) return "{" + headers[firstIdx] + "} {" + headers[lastIdx] + "}";
+        if (nameIdx !== -1) return "{" + headers[nameIdx] + "}";
+        return "{#}";
+    }
+
+    // Template that swaps the number in a name for a data token: "Lower Third 02" -> "Lower Third {Name}"
+    function suggestTemplate(stem, headers) {
+        var token = suggestToken(headers);
+        var seps = ["_", "-", " "];
+        var n = lastNumber(stem);
+        if (n) {
+            var sep = "_";
+            if (n.pre.length === 0 || arrayContains(seps, n.pre.charAt(n.pre.length - 1))) sep = "";
+            return n.pre + sep + token + n.post;
+        }
+        var lastChar = stem.charAt(stem.length - 1);
+        return stem + (arrayContains(seps, lastChar) ? "" : " ") + token;
+    }
+
+    // ---------- Building the new names ----------
+
+    function keyOf(dir, name) {
+        return ((dir === null || dir === undefined) ? "" : dir) + "/" + name;
+    }
+
+    // items: [{ name, stem, ext, dir, isFile }]  (dir may be null)
+    // opts:  { pattern, template, rows, lookup }  lookup: "number" (row = number in name) or "order"
+    // Returns one result per item; result.error is set if a name can't be built.
+    function buildResults(items, opts) {
+        var rows = opts.rows || [];
         var results = [];
-        var items = getItemsArrayForProcessing();
-        if(!items || items.length === 0) return results;
 
-        for(var idx=0; idx<items.length; idx++){
-            var sample = getSampleNameAt(idx);
-            if(!sample) sample = "Item" + (idx+1);
+        for (var idx = 0; idx < items.length; idx++) {
+            var item = items[idx];
+            var stem = item.stem;
 
-            // 1) try to extract number from user-specified pattern (if provided)
-            var numberObj = null;
-            if(txtPattern && txtPattern.text && txtPattern.text.indexOf("{#}") !== -1) {
-                numberObj = detectNumber(sample, txtPattern.text);
+            // 1) number from the user's pattern, 2) last number in the name, 3) position
+            var number = patternNumber(stem, opts.pattern);
+            if (number === null) {
+                var ln = lastNumber(stem);
+                if (ln) number = ln.number;
             }
-            // 2) fallback to last numeric group
-            if(!numberObj) numberObj = parseSampleNameNumber(sample);
-            // 3) fallback to index-based
-            if(!numberObj) {
-                var def = ("0" + (idx+1)).slice(-2);
-                numberObj = { number: def, pad: def.length, matched: false };
-            }
+            var fromName = number !== null;
+            if (!fromName) number = padNumber(idx + 1, 2);
 
-            var formattedNumber = numberObj.number;
+            // Which data row?
+            var rowIndex = idx;
+            if (opts.lookup === "number" && fromName) rowIndex = parseInt(number, 10) - 1;
+            var row = rows[rowIndex];
 
-            // Build template replacement
-            var tmpl = txtTemplate.text.replace(/\{#\}/g, formattedNumber);
+            var r = {
+                index: idx,
+                before: item.name,
+                number: number,
+                rowIndex: rowIndex,
+                ext: item.ext || "",
+                dir: item.dir === undefined ? null : item.dir,
+                sourceKey: (item.isFile && item.dir) ? keyOf(item.dir, item.name).toLowerCase() : null,
+                base: "",
+                after: "",
+                final: "",
+                action: "rename",
+                note: "",
+                error: ""
+            };
 
-            // Replace data tokens if present in dataSource
-            var row = dataSource[idx] || {};
-            for(var k in row) {
-                if(row.hasOwnProperty(k)) {
-                    var re = new RegExp("\\{" + escapeRegExp(k) + "\\}", "g");
-                    tmpl = tmpl.replace(re, row[k]);
+            if (rows.length > 0 && !row) {
+                r.error = "No data row " + (rowIndex + 1) + " (data has " + rows.length + ")";
+            } else {
+                var filled = fillTemplate(opts.template, number, row || {});
+                if (filled.unresolved.length > 0) {
+                    r.error = "Unknown field " + filled.unresolved.join(", ");
+                } else {
+                    r.base = sanitizeName(filled.text);
+                    if (r.base === "") r.error = "Name came out empty";
                 }
             }
-
-            // extension for preview
-            var ext = ".ext";
-            if(radioButtonFileMode && radioButtonFileMode.value && selectedFiles.length>0) {
-                try {
-                    var f = selectedFiles[idx] || selectedFiles[0];
-                    var parts = (f.name || "").split(".");
-                    ext = parts.length>1 ? ("." + parts.pop()) : "";
-                } catch(e) { ext = ""; }
-            }
-
-            results.push({ before: sample, after: tmpl + ext, number: formattedNumber });
+            r.after = r.base + r.ext;
+            r.final = r.after;
+            results.push(r);
         }
-
         return results;
     }
 
-    // ---------- Core: apply renaming (mutating) ----------
-    function applyRenaming(results) {
-        if(!results || results.length === 0) return;
+    // Decide what happens to each result given the conflict policy:
+    //   "halt" | "skip" | "keep" | "overwrite"
+    // existsFn(dir, name) says whether a file is already there. Sets r.action to one of
+    //   rename | overwrite | skip | unchanged | conflict | error   (and r.final / r.note)
+    function planConflicts(results, policy, existsFn) {
+        var used = {};     // names claimed so far in this batch
+        var sources = {};  // files that are part of this batch (about to be renamed)
+        var i, r;
 
-        // If queue mode, add comps to render queue first (if not already present)
-        if(radioButtonCompMode && radioButtonCompMode.value) {
-            var comps = getSelectedComps();
-            for(var c=0;c<comps.length;c++){
-                var comp = comps[c];
-                var exists = false;
-                for(var j=1;j<=app.project.renderQueue.numItems;j++){
-                    if(app.project.renderQueue.item(j).comp == comp) { exists = true; break; }
-                }
-                if(!exists) app.project.renderQueue.items.add(comp);
-            }
+        for (i = 0; i < results.length; i++) {
+            if (results[i].sourceKey) sources[results[i].sourceKey] = true;
         }
 
-        // Apply renaming
-        for(var i=0;i<results.length;i++){
-            var before = results[i].before;
-            var after = results[i].after;
+        for (i = 0; i < results.length; i++) {
+            r = results[i];
+            if (r.error) { r.action = "error"; continue; }
 
-            if(radioButtonFileMode && radioButtonFileMode.value) {
-                // FILE MODE
-                var fileObj = selectedFiles[i] || selectedFiles[0];
-                if(!fileObj || !fileObj.exists) continue;
+            r.final = r.after;
+            r.action = "rename";
+            r.note = "";
 
-                var folder = fileObj.parent;
-                var targetName = after;
-                var targetFile = File(folder.fsName + "/" + targetName);
+            var key = keyOf(r.dir, r.after).toLowerCase();
 
-                if(targetFile.exists) {
-                    if(radioButtonHalt && radioButtonHalt.value) { alert("Name conflict detected: " + targetName); return; }
-                    if(radioButtonSkip && radioButtonSkip.value) { continue; }
-                    if(radioButtonKeep && radioButtonKeep.value) {
-                        var base = targetName.replace(/(\.[^.]*)$/,"");
-                        var extMatch = targetName.match(/(\.[^.]*)$/);
-                        var ext = extMatch ? extMatch[0] : "";
-                        var k = 2;
-                        while(File(folder.fsName + "/" + base + "_" + k + ext).exists) k++;
-                        targetName = base + "_" + k + ext;
-                    }
-                    // overwrite -> proceed
-                }
-
-                try {
-                    fileObj.rename(targetName);
-                } catch(e) {
-                    alert("Failed to rename " + fileObj.name + ": " + e.toString());
-                }
-
-            } else {
-                // RENDER QUEUE MODE: set output module paths for matching comps
-                var comps = getSelectedComps();
-                var comp = comps[i] || comps[0];
-                if(!comp) continue;
-
-                for(var r = 1; r <= app.project.renderQueue.numItems; r++){
-                    var rq = app.project.renderQueue.item(r);
-                    if(rq.comp == comp) {
-                        try {
-                            var om = rq.outputModule(1);
-                            var outFolder = om.file && om.file.parent ? om.file.parent : Folder.myDocuments;
-                            var desiredBase = after.replace(/\.[^\.]+$/, ""); // strip preview ext if present
-                            var currentFile = om.file;
-                            var extension = "";
-                            if(currentFile && currentFile.name && currentFile.name.indexOf(".") !== -1) extension = currentFile.name.substr(currentFile.name.lastIndexOf("."));
-                            var newPath = (outFolder.fsName ? outFolder.fsName : Folder.myDocuments.fsName) + "/" + desiredBase + extension;
-                            om.file = new File(newPath);
-                        } catch(e) {
-                            alert("Failed to update output module for comp '" + comp.name + "': " + e.toString());
-                        }
-                        break;
-                    }
-                }
-            }
-        } // for results
-    }
-
-    function showReportWindow(results, isDryRun) {
-
-        try {
-            var title = isDryRun ? "Dry Run Report" : "Renaming Report";
-            var reportLines = [];
-
-            var reportDialog = new Window("dialog", title);
-            reportDialog.orientation = "column";
-            reportDialog.alignChildren = ["fill", "top"];
-            reportDialog.margins = 15;
-
-            if (isDryRun) {
-                reportLines.push("DRY RUN REPORT");
-                reportLines.push("Preview only, no real action taken.");
-                reportLines.push("------------------------------------\n");
-            } else {
-                reportLines.push("RENAMING REPORT");
-                reportLines.push("The following changes were made.");
-                reportLines.push("------------------------------------\n");
+            if (r.sourceKey && r.sourceKey === key) { // already has this name
+                r.action = "unchanged";
+                used[key] = true;
+                continue;
             }
 
-            for (var i = 0; i < results.length; i++) {
-                var r = results[i];
-                reportLines.push(r.before + "   →   " + r.after);
+            var inBatch = used.hasOwnProperty(key);
+            var onDisk = r.dir !== null && existsFn(r.dir, r.after);
+
+            if (!inBatch && !onDisk) { used[key] = true; continue; }
+
+            // Overwriting must never hit another item of this batch
+            if (policy === "overwrite" && (inBatch || sources[key])) {
+                r.action = "error";
+                r.error = inBatch ? "Two items would get the name " + r.after
+                                  : r.after + " is another file in this batch";
+                continue;
             }
 
-            // Report text
-            var reportText = reportDialog.add("edittext", undefined, "", { multiline: true, scrolling: true });
-            reportText.preferredSize = [600, 300];
+            if (policy === "skip") { r.action = "skip"; r.note = r.after + " already exists"; continue; }
 
-            reportText.text = reportLines.join("\n");
+            if (policy === "keep") {
+                var k = 2, cand, ckey;
+                do {
+                    cand = r.base + "_" + k + r.ext;
+                    ckey = keyOf(r.dir, cand).toLowerCase();
+                    k++;
+                } while (used.hasOwnProperty(ckey) || sources[ckey] || (r.dir !== null && existsFn(r.dir, cand)));
+                r.final = cand;
+                r.note = "kept both";
+                used[ckey] = true;
+                continue;
+            }
 
-            var okButton = reportDialog.add("button", undefined, "OK");
+            if (policy === "overwrite") { r.action = "overwrite"; r.note = "overwrites existing"; used[key] = true; continue; }
 
-        } catch (err) {
-            alert(err);
+            // halt
+            r.action = "conflict";
+            r.note = r.after + (inBatch ? " is used twice in this batch" : " already exists");
         }
-        reportDialog.show();
+        return results;
     }
 
-    // ---------- Execution Buttons ----------
-    var groupExecWrap = renamerPanel.add("group");
-    groupExecWrap.orientation = "row";
-    groupExecWrap.alignChildren = ["fill","top"];
-    var groupExec = groupExecWrap.add("group");
-    groupExec.orientation = "row";
-    groupExec.alignment = ["right","top"];
-    groupExec.spacing = 10;
-
-    var buttonDryRun = groupExec.add("button", undefined, "Dry Run (Report only)");
-    var buttonRenameNow = groupExec.add("button", undefined, "Rename Now!");
-
-    // Disable buttons by default
-    buttonDryRun.enabled = false;
-    buttonRenameNow.enabled = false;
-
-    // Helper function to enable/disable the execution buttons
-    function updateExecutionButtonsState() {
-        var hasItems = getItemsArrayForProcessing().length > 0;
-        var hasData = dataSource && dataSource.length > 0;
-        var enable = hasItems && hasData;
-        buttonDryRun.enabled = enable;
-        buttonRenameNow.enabled = enable;
-    }
-
-    // ---------- Dry Run handler ----------
-    buttonDryRun.onClick = function() {
-        var results = generateFilenames();
-        showReportWindow(results, true); // Dry Run mode is TRUE
-    }
-
-    // ---------- Rename Now handler ----------
-    buttonRenameNow.onClick = function() {
-        var results = generateFilenames();
-        applyRenaming(results);
-        showReportWindow(results, false); // Dry Run mode is FALSE
-    };
-
-    itemSelectionButton.onClick = function() {
-        // If we are in file mode, the button opens a file selection dialog
-        if (radioButtonFileMode) {
-            selectedFiles = [];
-            var f = File.openDialog("Select files (or cancel to select a folder)", "", true);
-            if(f) {
-                if(f instanceof Array) selectedFiles = f;
-                else if(f instanceof File) selectedFiles = [f];
-            } else {
-                var folder = Folder.selectDialog("Select a folder containing files");
-                if(folder) {
-                    var all = folder.getFiles();
-                    for(var i=0;i<all.length;i++) if(all[i] instanceof File) selectedFiles.push(all[i]);
-                } else return;
-            }
-            autoSuggestFilenameTemplate();
-            updatePreview(0);
-            updateExecutionButtonsState();
-        } else {
-            // Otherwise, clicking the button duplicates a copy
-            // of the selected comp for each item in the data source
-
+    // Any result that should stop the whole run?
+    function blockers(results) {
+        var out = [];
+        for (var i = 0; i < results.length; i++) {
+            if (results[i].action === "error" || results[i].action === "conflict") out.push(results[i]);
         }
-    };
-
-    txtData.onChange = function() {
-        parseData(txtData.text);
-        updateExecutionButtonsState();
-    };
-
-    buttonChooseFile.onClick = function() {
-        var f = File.openDialog("Select CSV/TSV/JSON file");
-        if(!f) return;
-        f.open("r"); var contents = f.read(); f.close();
-        txtData.text = contents;
-        dataHintActive = false;
-        parseData(contents);
-        updateExecutionButtonsState();
-    };
-
-    // ---------- Initialize UI on open ----------
-    var sampleName = getSampleNameAt(0) || "Sample01";
-
-    // Numbering pattern auto-detect
-    if(!numberPatternModified) {
-        var nMatch = sampleName.match(/(\d+)/);
-        if(nMatch) txtPattern.text = sampleName.substring(0,nMatch.index)+"{#}"+sampleName.substring(nMatch.index+nMatch[0].length);
-        else txtPattern.text = sampleName;
-        groupPattern.text = "3: Numbering Pattern (Autodetected)";
+        return out;
     }
 
-    // Filename template auto-suggest if we already have headers
-    if(!filenamePatternModified && dataHeaders.length>0) {
-        autoSuggestFilenameTemplate();
-    }
+    return {
+        parseData: parseData,
+        parseDelimited: parseDelimited,
+        detectDelimiter: detectDelimiter,
+        lastNumber: lastNumber,
+        patternNumber: patternNumber,
+        fillTemplate: fillTemplate,
+        sanitizeName: sanitizeName,
+        suggestPattern: suggestPattern,
+        suggestTemplate: suggestTemplate,
+        buildResults: buildResults,
+        planConflicts: planConflicts,
+        blockers: blockers,
+        trim: trim
+    };
+})();
+//#CORE-END
 
-    labelFields.text = "Available tokens: " + availableTokens.join(", ");
-    updatePreview(0);
 
-    updateSelectionInfo();
-    updateExecutionButtonsState();
+// ============================================================================
+// 2. AFTER EFFECTS ACCESS (selection, render queue, files)
+// ============================================================================
 
-
-    renamerPanel.center();
-    renamerPanel.show();
+function decodeName(name) {
+    try { return decodeURI(name); } catch (e) { return name; }
 }
 
-// --- Launch ---
+// "clip.final.mov" -> { stem: "clip.final", ext: ".mov" }
+function splitExtension(fileName) {
+    var dot = fileName.lastIndexOf(".");
+    if (dot > 0) return { stem: fileName.substring(0, dot), ext: fileName.substring(dot) };
+    return { stem: fileName, ext: "" };
+}
+
+function getSelectedComps() {
+    var sel = app.project.selection || [];
+    var out = [];
+    for (var i = 0; i < sel.length; i++) {
+        if (sel[i] instanceof CompItem) out.push(sel[i]);
+    }
+    return out;
+}
+
+// First render queue item for a comp, or null
+function findQueueItem(comp) {
+    var rq = app.project.renderQueue;
+    for (var i = 1; i <= rq.numItems; i++) {
+        var item = rq.item(i);
+        if (item.comp && item.comp.id === comp.id) return item;
+    }
+    return null;
+}
+
+// Where a queued comp currently renders to: { dir, ext } (dir null if not queued yet)
+function queueTarget(comp) {
+    var rqItem = findQueueItem(comp);
+    if (!rqItem) return { dir: null, ext: "" };
+    var file = rqItem.outputModule(1).file;
+    if (!file) return { dir: Folder.myDocuments.fsName, ext: "" };
+    return {
+        dir: file.parent ? file.parent.fsName : Folder.myDocuments.fsName,
+        ext: splitExtension(decodeName(file.name)).ext
+    };
+}
+
+function compItems(comps) {
+    var items = [];
+    for (var i = 0; i < comps.length; i++) {
+        var t = queueTarget(comps[i]);
+        items.push({ name: comps[i].name, stem: comps[i].name, ext: t.ext, dir: t.dir, isFile: false, ref: comps[i] });
+    }
+    return items;
+}
+
+function fileItems(files) {
+    var items = [];
+    for (var i = 0; i < files.length; i++) {
+        var name = decodeName(files[i].name);
+        var parts = splitExtension(name);
+        items.push({
+            name: name, stem: parts.stem, ext: parts.ext,
+            dir: files[i].parent.fsName, isFile: true, ref: files[i]
+        });
+    }
+    return items;
+}
+
+function fileExists(dir, name) {
+    return new File(dir + "/" + name).exists;
+}
+
+function ensureQueued(comps) {
+    for (var i = 0; i < comps.length; i++) {
+        if (!findQueueItem(comps[i])) app.project.renderQueue.items.add(comps[i]);
+    }
+}
+
+// Carry out the renames in `results` (already planned and free of blockers).
+// Sets r.status to "done" | "failed: ..." for the report.
+function applyFileRenames(results, items) {
+    for (var i = 0; i < results.length; i++) {
+        var r = results[i];
+        if (r.action !== "rename" && r.action !== "overwrite") continue;
+        try {
+            var file = items[i].ref;
+            if (!file.exists) { r.status = "failed: source file is missing"; continue; }
+            if (r.action === "overwrite") {
+                var existing = new File(r.dir + "/" + r.final);
+                if (existing.exists) existing.remove();
+            }
+            r.status = file.rename(r.final) ? "done" : "failed: rename was refused";
+        } catch (e) {
+            r.status = "failed: " + e.toString();
+        }
+    }
+}
+
+function applyQueueRenames(results, items) {
+    for (var i = 0; i < results.length; i++) {
+        var r = results[i];
+        if (r.action !== "rename" && r.action !== "overwrite") continue;
+        try {
+            var rqItem = findQueueItem(items[i].ref);
+            if (!rqItem) { r.status = "failed: comp isn't in the render queue"; continue; }
+            var om = rqItem.outputModule(1);
+            var dir = om.file && om.file.parent ? om.file.parent.fsName : Folder.myDocuments.fsName;
+            om.file = new File(dir + "/" + r.final);
+            r.status = "done";
+        } catch (e) {
+            r.status = "failed: " + e.toString();
+        }
+    }
+}
+
+
+// ============================================================================
+// 3. UI
+// ============================================================================
+
+// Close the panel from a previous run
+if ($.global.batchRenamerWindow instanceof Window) {
+    try { $.global.batchRenamerWindow.close(); } catch (e) {}
+    $.global.batchRenamerWindow = null;
+}
+
+function batchRenamerPanel() {
+
+    // ---------- State ----------
+    var dataRows = [];                // parsed data rows
+    var dataHeaders = [];             // header names, for suggestions and the token list
+    var selectedFiles = [];           // File objects in file mode
+    var patternEdited = false;        // user typed in the pattern field
+    var templateEdited = false;       // user typed in the template field
+    var previewIndex = 0;
+    var previewCount = 0;
+    var lastAutoTemplate = "";
+
+    var HELPER_TEXT = "Paste data here (CSV, TSV, or JSON)";
+    var dataHintActive = true;
+
+    // ---------- Window ----------
+    var win = new Window("palette", "Batch Rename Utility", undefined, { resizeable: true });
+    $.global.batchRenamerWindow = win;
+    win.orientation = "column";
+    win.alignChildren = ["fill", "top"];
+    win.margins = 10;
+
+    // ---------- 1: Renaming mode ----------
+    var panelMode = win.add("panel", undefined, "1: Renaming Mode");
+    panelMode.orientation = "column";
+    panelMode.alignChildren = "fill";
+    panelMode.margins = 10;
+
+    var radioComps = panelMode.add("radiobutton", undefined, "Send named items to Queue");
+    var radioFiles = panelMode.add("radiobutton", undefined, "Rename existing files");
+    radioComps.value = true;
+
+    var groupSelect = panelMode.add("group");
+    groupSelect.orientation = "row";
+    groupSelect.alignChildren = ["right", "center"];
+    groupSelect.alignment = ["fill", "center"];
+    groupSelect.spacing = 10;
+
+    var buttonSelect = groupSelect.add("button", undefined, "Refresh Selection");
+    var labelSelect = groupSelect.add("statictext", undefined, "No comps selected");
+    labelSelect.justify = "right";
+    labelSelect.alignment = ["right", "center"];
+    labelSelect.preferredSize.width = 180;
+
+    // ---------- 2: Data source ----------
+    var panelData = win.add("panel", undefined, "2: Data Source");
+    panelData.orientation = "column";
+    panelData.alignChildren = "fill";
+    panelData.margins = 10;
+
+    var textData = panelData.add("edittext", undefined, HELPER_TEXT, { multiline: true });
+    textData.preferredSize.height = 80;
+
+    var groupDataButtons = panelData.add("group");
+    groupDataButtons.orientation = "row";
+    groupDataButtons.alignChildren = "left";
+    groupDataButtons.add("statictext", undefined, "Or:");
+    var buttonChooseFile = groupDataButtons.add("button", undefined, "Choose Data File...");
+    var labelData = groupDataButtons.add("statictext", undefined, "No data loaded");
+    labelData.justify = "right";
+    labelData.alignment = ["right", "center"];
+    labelData.preferredSize.width = 160;
+
+    // ---------- 3: Numbering pattern ----------
+    var panelPattern = win.add("panel", undefined, "3: Numbering Pattern");
+    panelPattern.orientation = "column";
+    panelPattern.alignChildren = "fill";
+    panelPattern.margins = 10;
+
+    panelPattern.add("statictext", undefined, "Use {#} to mark the number in the original name.");
+    var textPattern = panelPattern.add("edittext", undefined, "");
+    textPattern.helpTip = "e.g. Lower Third {#}";
+    textPattern.preferredSize.height = 25;
+
+    var groupLookup = panelPattern.add("group");
+    groupLookup.orientation = "row";
+    groupLookup.add("statictext", undefined, "Pick data row by:");
+    var dropLookup = groupLookup.add("dropdownlist", undefined, ["Number in name", "Selection order"]);
+    dropLookup.selection = 0;
+    dropLookup.helpTip = "Number in name: 'Lower Third 03' uses data row 3 (falls back to order if the name has no number).";
+
+    // ---------- 4: Filename template ----------
+    var panelTemplate = win.add("panel", undefined, "4: Filename Template");
+    panelTemplate.orientation = "column";
+    panelTemplate.alignChildren = "fill";
+    panelTemplate.margins = 10;
+
+    var labelFields = panelTemplate.add("statictext", undefined, "Available tokens: {#}");
+    labelFields.justify = "left";
+    labelFields.preferredSize.width = 300;
+
+    var textTemplate = panelTemplate.add("edittext", undefined, "{#}");
+    textTemplate.preferredSize.height = 25;
+
+    var groupPreview = panelTemplate.add("group");
+    groupPreview.orientation = "row";
+    groupPreview.alignChildren = ["fill", "center"];
+    var labelPreview = groupPreview.add("statictext", undefined, "");
+    labelPreview.alignment = ["fill", "center"];
+    labelPreview.preferredSize.width = 300;
+
+    var groupNav = panelTemplate.add("group");
+    groupNav.orientation = "row";
+    groupNav.alignChildren = ["center", "center"];
+    groupNav.spacing = 6;
+    var buttonPrev = groupNav.add("button", undefined, "<");
+    buttonPrev.preferredSize.width = 25;
+    var textPreviewIndex = groupNav.add("edittext", undefined, "1");
+    textPreviewIndex.preferredSize.width = 30;
+    textPreviewIndex.justify = "center";
+    var labelPreviewOf = groupNav.add("statictext", undefined, "of 0");
+    var buttonNext = groupNav.add("button", undefined, ">");
+    buttonNext.preferredSize.width = 25;
+
+    // ---------- 5: Conflicts ----------
+    var panelConflicts = win.add("panel", undefined, "5: Filename Conflicts");
+    panelConflicts.orientation = "column";
+    panelConflicts.alignChildren = "left";
+    panelConflicts.margins = 10;
+
+    var radioHalt = panelConflicts.add("radiobutton", undefined, "Halt on conflict");
+    var radioSkip = panelConflicts.add("radiobutton", undefined, "Skip existing items");
+    var radioKeep = panelConflicts.add("radiobutton", undefined, "Keep both");
+    var radioOverwrite = panelConflicts.add("radiobutton", undefined, "Overwrite existing files");
+    radioHalt.value = true; // safe default
+
+    // ---------- Run buttons ----------
+    var groupRun = win.add("group");
+    groupRun.orientation = "row";
+    groupRun.alignment = ["right", "top"];
+    groupRun.spacing = 10;
+    var buttonDryRun = groupRun.add("button", undefined, "Dry Run (Report only)");
+    var buttonRename = groupRun.add("button", undefined, "Rename Now!");
+    buttonDryRun.enabled = false;
+    buttonRename.enabled = false;
+
+    // ---------- Helpers ----------
+    function inFileMode() { return radioFiles.value; }
+
+    function conflictPolicy() {
+        if (radioSkip.value) return "skip";
+        if (radioKeep.value) return "keep";
+        if (radioOverwrite.value) return "overwrite";
+        return "halt";
+    }
+
+    function currentItems() {
+        return inFileMode() ? fileItems(selectedFiles) : compItems(getSelectedComps());
+    }
+
+    function currentOptions() {
+        return {
+            pattern: textPattern.text,
+            template: textTemplate.text,
+            rows: dataRows,
+            lookup: dropLookup.selection && dropLookup.selection.index === 1 ? "order" : "number"
+        };
+    }
+
+    function currentResults(items) {
+        return RenamerCore.buildResults(items || currentItems(), currentOptions());
+    }
+
+    // ---------- Preview ----------
+    function updatePreviewNav() {
+        textPreviewIndex.text = String(previewIndex + 1);
+        labelPreviewOf.text = "of " + previewCount;
+        buttonPrev.enabled = previewIndex > 0;
+        buttonNext.enabled = previewIndex < previewCount - 1;
+    }
+
+    function updatePreview(index) {
+        if (index === undefined) index = previewIndex;
+        var results = currentResults();
+        previewCount = results.length;
+        previewIndex = previewCount === 0 ? 0 : Math.max(0, Math.min(index, previewCount - 1));
+
+        if (previewCount === 0) {
+            labelPreview.text = "No preview available";
+        } else {
+            var r = results[previewIndex];
+            labelPreview.text = r.error ? "Problem: " + r.error : "Preview: " + r.after;
+        }
+        updatePreviewNav();
+    }
+
+    function updateRunButtons() {
+        var ok = currentItems().length > 0 && dataRows.length > 0;
+        buttonDryRun.enabled = ok;
+        buttonRename.enabled = ok;
+    }
+
+    function updateSelectionLabel() {
+        if (inFileMode()) {
+            labelSelect.text = selectedFiles.length === 0 ? "No files selected" : "Files selected: " + selectedFiles.length;
+        } else {
+            var n = getSelectedComps().length;
+            labelSelect.text = n === 0 ? "No comps selected" : "Comps selected: " + n;
+        }
+    }
+
+    // Suggest the numbering pattern and filename template from the first item's name
+    function autoSuggest() {
+        var items = currentItems();
+        var stem = items.length > 0 ? items[0].stem : "";
+        if (stem === "") return;
+
+        if (!patternEdited) {
+            textPattern.text = RenamerCore.suggestPattern(stem);
+            panelPattern.text = "3: Numbering Pattern (Autodetected)";
+        }
+        if (!templateEdited) {
+            textTemplate.text = RenamerCore.suggestTemplate(stem, dataHeaders);
+            lastAutoTemplate = textTemplate.text;
+            panelTemplate.text = "4: Filename Template (Autodetected)";
+        }
+    }
+
+    function refreshAll() {
+        updateSelectionLabel();
+        autoSuggest();
+        updatePreview(previewIndex);
+        updateRunButtons();
+    }
+
+    // ---------- Data ----------
+    function loadData(text) {
+        dataRows = [];
+        dataHeaders = [];
+        labelFields.text = "Available tokens: {#}";
+
+        if (!text || text === HELPER_TEXT) {
+            labelData.text = "No data loaded";
+            return;
+        }
+        try {
+            var parsed = RenamerCore.parseData(text);
+            dataRows = parsed.rows;
+            dataHeaders = parsed.headers;
+            labelData.text = dataRows.length === 0 ? "No data loaded" : dataRows.length + " rows (" + parsed.format + ")";
+            var tokens = ["{#}"];
+            for (var i = 0; i < dataHeaders.length; i++) tokens.push("{" + dataHeaders[i] + "}");
+            labelFields.text = "Available tokens: " + tokens.join(", ");
+        } catch (e) {
+            labelData.text = "Unable to read data";
+            alert("Couldn't read the data:\n" + e.message);
+        }
+    }
+
+    // ---------- Report ----------
+    function describe(r) {
+        if (r.error) return "ERROR   " + r.before + "  :  " + r.error;
+        if (r.action === "conflict") return "CONFLICT   " + r.before + "  →  " + r.after + "  (" + r.note + ")";
+        if (r.action === "skip") return "SKIPPED   " + r.before + "  (" + r.note + ")";
+        if (r.action === "unchanged") return "UNCHANGED   " + r.before;
+        var line = r.before + "   →   " + r.final;
+        if (r.note) line += "   (" + r.note + ")";
+        if (r.status && r.status !== "done") line += "   [" + r.status + "]";
+        return line;
+    }
+
+    function showReport(title, headline, results) {
+        var dlg = new Window("dialog", title);
+        dlg.orientation = "column";
+        dlg.alignChildren = ["fill", "top"];
+        dlg.margins = 15;
+
+        var lines = [headline, "------------------------------------", ""];
+        for (var i = 0; i < results.length; i++) lines.push(describe(results[i]));
+
+        var box = dlg.add("edittext", undefined, lines.join("\n"), { multiline: true, scrolling: true });
+        box.preferredSize = [640, 320];
+        dlg.add("button", undefined, "OK", { name: "ok" });
+        dlg.show();
+    }
+
+    // Build the full plan (names + conflicts). In comp mode, queue targets are looked up
+    // fresh so existing output files are checked too.
+    function makePlan() {
+        var items = currentItems();
+        var results = currentResults(items);
+        RenamerCore.planConflicts(results, conflictPolicy(), fileExists);
+        return { items: items, results: results };
+    }
+
+    function countActions(results, wanted) {
+        var n = 0;
+        for (var i = 0; i < results.length; i++) if (results[i].action === wanted) n++;
+        return n;
+    }
+
+    function blockedHeadline(results) {
+        var b = RenamerCore.blockers(results).length;
+        return "NOTHING WAS RENAMED. " + b + " item" + (b === 1 ? " needs" : "s need") + " attention first.";
+    }
+
+    // ---------- Events ----------
+    function setMode() {
+        buttonSelect.text = inFileMode() ? "Select Files to Rename..." : "Refresh Selection";
+        refreshAll();
+    }
+    radioComps.onClick = setMode;
+    radioFiles.onClick = setMode;
+
+    buttonSelect.onClick = function () {
+        if (!inFileMode()) { refreshAll(); return; }
+
+        var picked = File.openDialog("Select files (or cancel to select a folder)", "", true);
+        var chosen = [];
+        if (picked) {
+            chosen = picked instanceof Array ? picked : [picked];
+        } else {
+            var folder = Folder.selectDialog("Select a folder containing files");
+            if (!folder) return;
+            var all = folder.getFiles();
+            for (var i = 0; i < all.length; i++) if (all[i] instanceof File) chosen.push(all[i]);
+        }
+        selectedFiles = chosen;
+        refreshAll();
+    };
+
+    // Data box: clear the hint on focus, restore it when left empty
+    textData.onActivate = function () {
+        if (dataHintActive) { textData.text = ""; dataHintActive = false; }
+    };
+    textData.onDeactivate = function () {
+        if (RenamerCore.trim(textData.text) === "") { textData.text = HELPER_TEXT; dataHintActive = true; }
+    };
+    textData.onChange = function () {
+        loadData(textData.text);
+        autoSuggest();
+        updatePreview(0);
+        updateRunButtons();
+    };
+
+    buttonChooseFile.onClick = function () {
+        var f = File.openDialog("Select CSV/TSV/JSON file");
+        if (!f) return;
+        f.encoding = "UTF-8";
+        f.open("r");
+        var contents = f.read();
+        f.close();
+        textData.text = contents;
+        dataHintActive = false;
+        loadData(contents);
+        autoSuggest();
+        updatePreview(0);
+        updateRunButtons();
+    };
+
+    textPattern.onChanging = function () { patternEdited = true; updatePreview(0); };
+    textTemplate.onChanging = function () {
+        if (textTemplate.text !== lastAutoTemplate) templateEdited = true;
+        updatePreview(0);
+    };
+    dropLookup.onChange = function () { updatePreview(previewIndex); };
+
+    buttonPrev.onClick = function () { updatePreview(previewIndex - 1); };
+    buttonNext.onClick = function () { updatePreview(previewIndex + 1); };
+    function commitPreviewIndex() {
+        var n = parseInt(textPreviewIndex.text, 10);
+        if (isNaN(n)) { updatePreviewNav(); return; }
+        updatePreview(n - 1);
+    }
+    textPreviewIndex.onChange = commitPreviewIndex;
+    textPreviewIndex.onDeactivate = commitPreviewIndex;
+
+    win.onActivate = function () { // pick up project selection changes
+        if (!inFileMode()) { updateSelectionLabel(); updateRunButtons(); }
+    };
+    win.onResizing = win.onResize = function () { this.layout.resize(); };
+
+    buttonDryRun.onClick = function () {
+        var plan = makePlan();
+        var blocked = RenamerCore.blockers(plan.results).length;
+        var headline = "DRY RUN - nothing has been changed. " +
+            countActions(plan.results, "rename") + " to rename" +
+            (blocked ? ", " + blocked + " need attention." : ".");
+        showReport("Dry Run Report", headline, plan.results);
+    };
+
+    buttonRename.onClick = function () {
+        var plan = makePlan();
+
+        if (RenamerCore.blockers(plan.results).length > 0) {
+            showReport("Can't Rename Yet", blockedHeadline(plan.results), plan.results);
+            return;
+        }
+
+        if (inFileMode()) {
+            var n = countActions(plan.results, "rename") + countActions(plan.results, "overwrite");
+            if (n === 0) { alert("Nothing to rename."); return; }
+            if (!confirm("Rename " + n + " file" + (n === 1 ? "" : "s") + " on disk? This can't be undone from After Effects.")) return;
+            applyFileRenames(plan.results, plan.items);
+            selectedFiles = [];
+        } else {
+            app.beginUndoGroup("Batch Rename: Send to Render Queue");
+            try {
+                var comps = getSelectedComps();
+                ensureQueued(comps);
+                // Plan again now that every comp is queued, so output folders are known
+                plan = makePlan();
+                if (RenamerCore.blockers(plan.results).length > 0) {
+                    showReport("Can't Rename Yet",
+                        blockedHeadline(plan.results) + " (The comps were added to the Render Queue.)", plan.results);
+                    return;
+                }
+                applyQueueRenames(plan.results, plan.items);
+            } finally {
+                try { app.endUndoGroup(); } catch (e) {}
+            }
+        }
+
+        showReport("Renaming Report", "RENAMING REPORT - " + countActions(plan.results, "rename") + " renamed.", plan.results);
+        refreshAll();
+    };
+
+    // ---------- Open ----------
+    refreshAll();
+    win.center();
+    win.show();
+}
+
 batchRenamerPanel();
