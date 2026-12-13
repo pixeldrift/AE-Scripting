@@ -1,18 +1,18 @@
 // SnapDragon
-// Steps one layer (the "target", e.g. an animated playhead) from layer to layer across a
-// layout, such as the notes in a piece of sheet music, setting a position keyframe at the
-// current time each time you step.
+// Steps one layer (the "target", e.g. an animated playhead or highlight bracket) from layer
+// to layer across a layout, such as the notes in a piece of sheet music. Each step moves the
+// target onto the next layer's ANCHOR POINT and sets a position keyframe at the current time.
 //
 //   1. Pick the target layer (or leave it on "Current Selection").
 //   2. Optionally type a Layer Filter so only layers with that text in their name count
 //      as stops (e.g. "note").
-//   3. Move the time marker to where the playhead should arrive, press -> and the target
-//      snaps onto the next layer to the right in its row, with a keyframe at that time.
+//   3. Move the time marker to where the target should arrive, press ->, and the target's
+//      anchor point lands on the next layer's anchor point in its row, with a keyframe.
 //
 // Rows and columns: layers within "Row (H)" pixels vertically of the target are in its
 // row; layers within "Column (W)" pixels horizontally are in its column (a chord).
 //
-//   <- ->   previous / next layer in the row.   X only, linear keyframe: the playhead glides.
+//   <- ->   previous / next layer in the row.   X only, linear keyframe: the target glides.
 //   |<  >|  first / last layer in the row.      X only, jumps there.
 //   ^  v    layer above / below in the column.  Y only, jumps there.
 //   top bottom  first / last in the column.     Y only, jumps there.
@@ -22,11 +22,19 @@
 // "Jumps" means the keyframe before it is set to hold, so the move happens at the moment
 // of the keyframe instead of drifting across the whole interval.
 //
-// Snap points: choose which point of the note (A) lands on which point of the target (B),
-// on a 3x3 grid. The default is center on center.
+// Size to Width: for a highlight bracket (a shape layer). Resizes the target so its width
+// matches the layer it's sitting on, keyframed at the current time. The shape is STRETCHED,
+// not scaled, so rounded ends and corners keep their shape and the stroke keeps its weight:
+//   - rectangles / ellipses get a wider Size (corner roundness is untouched)
+//   - bezier paths have the points on each side of the shape's center pushed apart, so the
+//     end caps keep their shape and only the middle gets longer
+//   - separate pieces (a left cap and a right cap) slide apart
+// It grows evenly around the shape's center, so put the bracket's anchor point at its
+// center. "Extra width" adds a fixed margin on top of the note's width.
+// Tick "Size when stepping" to do this automatically with every step.
 //
 // Position is split into separate X / Y properties on the target (needed to key X alone).
-// Only the target's position changes: no scaling, no color. 2D layers only.
+// 2D layers only.
 //
 // Layout: 1. CORE (pure math)  2. AE access  3. UI
 // ExtendScript is ES3: no Array.indexOf, String.trim, let/const, JSON.
@@ -70,9 +78,13 @@ var SnapCore = (function () {
         return m;
     }
 
+    // Where a layer's anchor point sits in the comp (just its Position when it has no parent)
+    function anchorInComp(transforms) {
+        return apply(chainMatrix(transforms), transforms[0].anchor);
+    }
+
     // Turn a movement in comp space into the movement of a layer's Position property, whose
-    // values live in the parent's space: delta_parent = inverse(parent's linear part) * delta.
-    // parentTransforms = [parent, grandparent ...] (empty when the layer has no parent)
+    // values live in the parent's space. parentTransforms = [parent, grandparent ...]
     function toParentSpace(delta, parentTransforms) {
         if (parentTransforms.length === 0) return [delta[0], delta[1]];
         var m = chainMatrix(parentTransforms);
@@ -81,33 +93,54 @@ var SnapCore = (function () {
         return [(m.d * delta[0] - m.c * delta[1]) / det, (-m.b * delta[0] + m.a * delta[1]) / det];
     }
 
-    // Axis-aligned bounds of a layer's source rect corners, given its chain of transforms
-    function compBounds(rect, transforms) {
+    // How much a layer's own x-axis is stretched in the comp (scale, including its parents')
+    function xScale(transforms) {
         var m = chainMatrix(transforms);
-        var corners = [[rect.left, rect.top], [rect.left + rect.width, rect.top],
-                       [rect.left + rect.width, rect.top + rect.height], [rect.left, rect.top + rect.height]];
-        var b = { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity };
-        for (var i = 0; i < corners.length; i++) {
-            var p = apply(m, corners[i]);
-            if (p[0] < b.left) b.left = p[0];
-            if (p[0] > b.right) b.right = p[0];
-            if (p[1] < b.top) b.top = p[1];
-            if (p[1] > b.bottom) b.bottom = p[1];
+        return Math.sqrt(m.a * m.a + m.b * m.b);
+    }
+
+    // Width, in the comp, of a layer's source rect (axis-aligned bounds of its corners)
+    function compWidth(rect, transforms) {
+        var m = chainMatrix(transforms);
+        var xs = [rect.left, rect.left + rect.width], ys = [rect.top, rect.top + rect.height];
+        var min = Infinity, max = -Infinity;
+        for (var i = 0; i < 2; i++) {
+            for (var j = 0; j < 2; j++) {
+                var x = apply(m, [xs[i], ys[j]])[0];
+                if (x < min) min = x;
+                if (x > max) max = x;
+            }
         }
-        return b;
+        return max - min;
     }
 
-    // Point on a bounds box by 3x3 grid index: 0 1 2 / 3 4 5 / 6 7 8 (4 = center)
-    function gridPoint(b, index) {
-        var col = index % 3, row = Math.floor(index / 3);
-        return [col === 0 ? b.left : (col === 1 ? (b.left + b.right) / 2 : b.right),
-                row === 0 ? b.top : (row === 1 ? (b.top + b.bottom) / 2 : b.bottom)];
+    // ---- stretching a shape wider without scaling it ----
+    // Everything left of `center` moves left by delta/2, everything right moves right by
+    // delta/2, so the total width grows by delta and each end keeps its exact shape.
+    function stretchX(x, center, delta) {
+        if (Math.abs(x - center) < 1e-6) return x;
+        return x < center ? x - delta / 2 : x + delta / 2;
     }
 
-    // Choose the stop to snap to.
-    // points: [{ x, y, ... }] snap points of the candidate layers; ref: {x, y} where the target is now.
+    // A rectangle with center x `cx` and width `w`. If it spans the center it gets wider
+    // (corner roundness is a separate property and is left alone). If it sits entirely on
+    // one side it slides over instead. Returns { x, width }.
+    function stretchRect(cx, w, center, delta) {
+        var left = cx - w / 2, right = cx + w / 2;
+        if (left < center && right > center) return { x: cx, width: Math.max(0, w + delta) };
+        return { x: stretchX(cx, center, delta), width: w };
+    }
+
+    function stretchVertices(vertices, center, delta) {
+        var out = [];
+        for (var i = 0; i < vertices.length; i++) out.push([stretchX(vertices[i][0], center, delta), vertices[i][1]]);
+        return out;
+    }
+
+    // ---- choosing where to step ----
+    // points: [{ x, y, ... }] anchor points of the candidate layers; ref: {x, y} where the target is.
     // tolX / tolY: how far in x / y still counts as the same column / row.
-    // command: next prev rowStart rowEnd down up colStart colEnd carriage
+    // command: next prev rowStart rowEnd down up colStart colEnd carriage here
     // Returns a point from `points`, or null.
     function pick(command, points, ref, tolX, tolY) {
         var i, p, best = null;
@@ -143,6 +176,7 @@ var SnapCore = (function () {
                 case "up":       if (inCol(p) && p.y < ref.y - tolY) consider(p, -p.y, Math.abs(p.x - ref.x)); break;
                 case "colStart": if (inCol(p)) consider(p, p.y, Math.abs(p.x - ref.x)); break;
                 case "colEnd":   if (inCol(p)) consider(p, -p.y, Math.abs(p.x - ref.x)); break;
+                case "here":     if (inRow(p) && inCol(p)) consider(p, Math.abs(p.x - ref.x) + Math.abs(p.y - ref.y), 0); break;
             }
         }
         return best ? best.q : null;
@@ -161,7 +195,8 @@ var SnapCore = (function () {
 
     return {
         fromTransform: fromTransform, multiply: multiply, apply: apply, chainMatrix: chainMatrix,
-        toParentSpace: toParentSpace, compBounds: compBounds, gridPoint: gridPoint,
+        anchorInComp: anchorInComp, toParentSpace: toParentSpace, xScale: xScale, compWidth: compWidth,
+        stretchX: stretchX, stretchRect: stretchRect, stretchVertices: stretchVertices,
         pick: pick, commandInfo: commandInfo
     };
 })();
@@ -205,14 +240,6 @@ function is3D(layer) {
     return (layer instanceof CameraLayer) || (layer instanceof LightLayer) || (layer.threeDLayer === true);
 }
 
-// Comp-space bounds of a layer at a time, or null if it has none
-function layerBounds(layer, time) {
-    var rect;
-    try { rect = layer.sourceRectAtTime(time, true); } catch (e) { return null; }
-    if (!rect || !(rect.width > 0 || rect.height > 0)) return null;
-    return SnapCore.compBounds(rect, transformChain(layer, time));
-}
-
 function nameMatches(layer, filter) {
     if (filter === "") return true;
     return layer.name.toLowerCase().indexOf(filter.toLowerCase()) !== -1;
@@ -239,6 +266,45 @@ function positionKeyTimes(layer) {
         for (var k = 1; k <= props[p].numKeys; k++) times.push(props[p].keyTime(k));
     }
     return times;
+}
+
+// Stretch every shape in a layer's contents by `delta` (in the layer's own units) about `center`
+// (x, in layer space), keyframed at `time`. Returns how many shapes it changed; anything it
+// can't touch (expressions, unsupported shape types) is added to `notes`.
+function stretchContents(group, center, delta, time, notes) {
+    var changed = 0;
+    for (var i = 1; i <= group.numProperties; i++) {
+        var p = group.property(i);
+        var prop;
+
+        if (p.matchName === "ADBE Vector Group") {
+            changed += stretchContents(p.property("ADBE Vectors Group"), center, delta, time, notes);
+
+        } else if (p.matchName === "ADBE Vector Shape - Rect" || p.matchName === "ADBE Vector Shape - Ellipse") {
+            var isRect = p.matchName === "ADBE Vector Shape - Rect";
+            var sizeProp = p.property(isRect ? "ADBE Vector Rect Size" : "ADBE Vector Ellipse Size");
+            var posProp = p.property(isRect ? "ADBE Vector Rect Position" : "ADBE Vector Ellipse Position");
+            if (sizeProp.expressionEnabled || posProp.expressionEnabled) { notes.push(p.name + " has an expression"); continue; }
+            var size = sizeProp.valueAtTime(time, false), pos = posProp.valueAtTime(time, false);
+            var r = SnapCore.stretchRect(pos[0], size[0], center, delta);
+            setKey(sizeProp, time, [r.width, size[1]], false);
+            if (Math.abs(r.x - pos[0]) > 1e-9) setKey(posProp, time, [r.x, pos[1]], false);
+            changed++;
+
+        } else if (p.matchName === "ADBE Vector Shape - Group") {
+            prop = p.property("ADBE Vector Shape");
+            if (prop.expressionEnabled) { notes.push(p.name + " has an expression"); continue; }
+            var shape = prop.valueAtTime(time, false);
+            var stretched = new Shape();
+            stretched.vertices = SnapCore.stretchVertices(shape.vertices, center, delta);
+            stretched.inTangents = shape.inTangents;   // tangents are relative to their vertex, so the end curves keep their shape
+            stretched.outTangents = shape.outTangents;
+            stretched.closed = shape.closed;
+            setKey(prop, time, stretched, false);
+            changed++;
+        }
+    }
+    return changed;
 }
 
 
@@ -340,36 +406,20 @@ function positionKeyTimes(layer) {
         { label: "⤞", tip: "Move the time marker to the target's next keyframe.", onClick: function () { seekKey(1); } }
     ]);
 
-    // ---------- snap points ----------
-    function gridPicker(title, startIndex) {
-        var g = win.add("group");
-        g.orientation = "column";
-        g.alignChildren = ["center", "top"];
-        g.add("statictext", undefined, title);
-        var radios = [];
-        for (var r = 0; r < 3; r++) {
-            var row = g.add("group");
-            row.orientation = "row";
-            for (var c = 0; c < 3; c++) {
-                var rb = row.add("radiobutton", undefined, "");
-                rb.index = r * 3 + c;
-                radios.push(rb);
-                rb.onClick = function () { // one choice across all nine (the rows are separate groups)
-                    for (var i = 0; i < radios.length; i++) radios[i].value = (radios[i] === this);
-                };
-            }
-        }
-        radios[startIndex].value = true;
-        return {
-            radios: radios,
-            value: function () {
-                for (var i = 0; i < radios.length; i++) if (radios[i].value) return radios[i].index;
-                return 4;
-            }
-        };
-    }
-    var pickNote = gridPicker("Snap point on the note (A):", 4);
-    var pickTarget = gridPicker("Snap point on the target (B):", 4);
+    // ---------- size to width ----------
+    var panelSize = win.add("panel", undefined, "Highlight");
+    panelSize.orientation = "column";
+    panelSize.alignChildren = ["fill", "top"];
+    panelSize.margins = 12;
+
+    var buttonSize = panelSize.add("button", undefined, "↔  Size to Width");
+    buttonSize.helpTip = "Stretch the target (a shape layer) to the width of the layer it's sitting on, keyframed at the current time.";
+    var groupExtra = panelSize.add("group");
+    groupExtra.add("statictext", undefined, "Extra width (px):");
+    var textExtra = groupExtra.add("edittext", undefined, "0");
+    textExtra.preferredSize.width = 45;
+    var checkAuto = panelSize.add("checkbox", undefined, "Size when stepping");
+    checkAuto.helpTip = "Also size the target to each layer it steps onto.";
 
     // ---------- target / candidates ----------
     function refreshList() {
@@ -402,6 +452,43 @@ function positionKeyTimes(layer) {
         return layer;
     }
 
+    // Anchor point of every layer that can be a stop: [{ x, y, layer }]
+    function collectStops(comp, target, time) {
+        var filter = textFilter.text;
+        var stops = [];
+        for (var i = 1; i <= comp.numLayers; i++) {
+            var l = comp.layer(i);
+            if (l.index === target.index || !l.enabled || is3D(l) || !nameMatches(l, filter)) continue;
+            var pt = SnapCore.anchorInComp(transformChain(l, time));
+            stops.push({ x: pt[0], y: pt[1], layer: l });
+        }
+        return stops;
+    }
+
+    // Stretch the target so it's as wide as `stopLayer`
+    function sizeToLayer(target, stopLayer, time) {
+        if (!(target instanceof ShapeLayer)) { alert("Size to Width needs a shape layer as the target."); return; }
+
+        var noteRect, ownRect;
+        try { noteRect = stopLayer.sourceRectAtTime(time, true); ownRect = target.sourceRectAtTime(time, false); } catch (e) { return; }
+        if (!noteRect || !ownRect || !(ownRect.width > 0)) return;
+
+        var extra = parseFloat(textExtra.text);
+        if (isNaN(extra)) extra = 0;
+
+        var wanted = SnapCore.compWidth(noteRect, transformChain(stopLayer, time)) + extra;   // in the comp
+        var scaleX = SnapCore.xScale(transformChain(target, time));                          // layer units -> comp
+        if (scaleX < 1e-9) return;
+        var delta = wanted / scaleX - ownRect.width;                                          // in layer units
+        if (Math.abs(delta) < 1e-6) return;
+
+        var notes = [];
+        var center = ownRect.left + ownRect.width / 2;
+        var changed = stretchContents(target.property("ADBE Root Vectors Group"), center, delta, time, notes);
+        if (changed === 0) notes.push("No rectangles, ellipses or paths found to stretch");
+        if (notes.length > 0) alert("Size to Width:\n\n" + notes.join("\n"));
+    }
+
     function snap(command) {
         var comp = app.project.activeItem;
         if (!(comp instanceof CompItem)) { alert("Open a composition."); return; }
@@ -415,23 +502,14 @@ function positionKeyTimes(layer) {
 
         app.beginUndoGroup("SnapDragon");
         try {
-            // Where the target is now, and the stops it can go to
-            var tb = layerBounds(target, time);
-            if (!tb) { alert("The target layer has no bounds to snap with."); return; }
-            var here = SnapCore.gridPoint(tb, pickTarget.value());
+            var here = SnapCore.anchorInComp(transformChain(target, time));
             var ref = { x: here[0], y: here[1] };
 
-            var filter = textFilter.text;
-            var stops = [];
-            for (var i = 1; i <= comp.numLayers; i++) {
-                var l = comp.layer(i);
-                if (l.index === target.index || !l.enabled || is3D(l) || !nameMatches(l, filter)) continue;
-                var b = layerBounds(l, time);
-                if (!b) continue;
-                var pt = SnapCore.gridPoint(b, pickNote.value());
-                stops.push({ x: pt[0], y: pt[1], layer: l });
+            var stops = collectStops(comp, target, time);
+            if (stops.length === 0) {
+                alert("No layers to snap to" + (textFilter.text ? " matching \"" + textFilter.text + "\"" : "") + ".");
+                return;
             }
-            if (stops.length === 0) { alert("No layers to snap to" + (filter ? " matching \"" + filter + "\"" : "") + "."); return; }
 
             var stop = SnapCore.pick(command, stops, ref, tolerance(tolX.text), tolerance(tolY.text));
             if (!stop) return; // nothing further in that direction
@@ -449,12 +527,35 @@ function positionKeyTimes(layer) {
 
             if (info.x && Math.abs(d[0]) > 1e-6) setKey(xProp, time, xProp.valueAtTime(time, false) + d[0], !info.glide);
             if (info.y && Math.abs(d[1]) > 1e-6) setKey(yProp, time, yProp.valueAtTime(time, false) + d[1], !info.glide);
+
+            if (checkAuto.value) sizeToLayer(target, stop.layer, time);
         } catch (e) {
             alert("SnapDragon error: " + e.message + (e.line ? " (line " + e.line + ")" : ""));
         } finally {
             app.endUndoGroup();
         }
     }
+
+    buttonSize.onClick = function () {
+        var comp = app.project.activeItem;
+        if (!(comp instanceof CompItem)) { alert("Open a composition."); return; }
+        var target = getTarget(comp);
+        if (!target) return;
+
+        app.beginUndoGroup("SnapDragon: Size to Width");
+        try {
+            var time = comp.time;
+            var here = SnapCore.anchorInComp(transformChain(target, time));
+            var stop = SnapCore.pick("here", collectStops(comp, target, time), { x: here[0], y: here[1] },
+                Math.max(tolerance(tolX.text), 1), Math.max(tolerance(tolY.text), 1));
+            if (!stop) { alert("The target isn't sitting on one of the layers. Step onto one first, or raise the Column / Row tolerances."); return; }
+            sizeToLayer(target, stop.layer, time);
+        } catch (e) {
+            alert("SnapDragon error: " + e.message + (e.line ? " (line " + e.line + ")" : ""));
+        } finally {
+            app.endUndoGroup();
+        }
+    };
 
     function seekKey(direction) {
         var comp = app.project.activeItem;
