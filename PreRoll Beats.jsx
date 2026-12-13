@@ -98,3 +98,38 @@ function addSlider(layer, name, value) {
     if (skipped.length > 0) msg += "\n\nSkipped (can't time-remap): " + skipped.join(", ");
     alert(msg);
 })();
+
+
+// ---------------------------------------------------------------------------
+// IDEAS FOR LATER (from the original notes; none of this is built)
+// ---------------------------------------------------------------------------
+//
+// - Use markers INSIDE the precomp to define the beats, instead of fixed-length slots.
+//   Each beat would be the span from one precomp marker to the next, with the hit at a
+//   marker whose comment is "hit" (or the marker's own time). Beats could then differ in
+//   length. In the expression: read the precomp's markers with
+//   comp("Precomp Name").marker, which needs the precomp's name.
+//
+// - Use the marker DURATION to specify beat duration. A layer marker with a duration
+//   could mean "play the follow-through for this long" (or stretch the slot to fit), via
+//   marker.key(k).duration.
+//
+// - Use the COMMENT to specify pre-roll frames as well as the beat number, for example
+//   "2:6" for beat 2 with 6 frames of pre-roll, or a "beat:preroll" pair. Parse with
+//   split(":") and fall back to the slider when the second part is missing.
+//
+// - Named ranges? Marker comments that are names ("soft", "hard", "double") mapped to
+//   slots through a lookup table at the top of the expression, instead of bare numbers.
+//
+// - Blending animation values? The beats hard-cut when one interrupts another. Blending
+//   would mean crossfading between the outgoing beat's pose and the incoming one over a
+//   few frames, which needs both poses evaluated at once. An expression on a single
+//   time-remap can only return one time, so this probably needs two copies of the layer
+//   (A/B, alternating on each marker) with opacity or a pose-matching crossfade.
+//
+// Loose fragments left in the same note, with no explanation (possibly a separate idea,
+// for dialogue / talking-character animation):
+//   Interrupting
+//   Talking simultaneously
+//   Info dumping
+//   Tangents
